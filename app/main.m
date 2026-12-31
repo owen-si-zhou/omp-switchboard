@@ -5,10 +5,15 @@
 // Build: ./build.sh
 
 #import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
 #import <libproc.h>
 
-static NSString *const kBundleID = @"com.mitchellh.ghostty";
+static NSString *const kAppGhostty = @"com.mitchellh.ghostty";
+static NSString *const kAppITerm = @"com.googlecode.iterm2";
+static NSString *const kAppTerminal = @"com.apple.Terminal";
+static NSString *const kRowSep = @"@@ROW@@";
+static NSString *const kFieldSep = @"@@FLD@@";
 static const CGFloat kPanelWidth = 640;
 static const CGFloat kSearchHeight = 46;
 static const CGFloat kRowHeight = 46;
@@ -26,11 +31,44 @@ static NSString *RunAppleScript(NSString *source, NSDictionary **errOut) {
 	return result.stringValue;
 }
 
-static BOOL GhosttyRunning(void) {
+static BOOL AppRunning(NSString *bundleID) {
 	for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
-		if ([app.bundleIdentifier isEqualToString:kBundleID]) return YES;
+		if ([app.bundleIdentifier isEqualToString:bundleID]) return YES;
 	}
 	return NO;
+}
+
+static NSString *AppDisplayName(NSString *bundleID) {
+	if ([bundleID isEqualToString:kAppGhostty]) return @"Ghostty";
+	if ([bundleID isEqualToString:kAppITerm]) return @"iTerm2";
+	if ([bundleID isEqualToString:kAppTerminal]) return @"Terminal";
+	if (bundleID.length == 0) return @"";
+	for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+		if ([app.bundleIdentifier isEqualToString:bundleID]) {
+			NSString *n = app.localizedName;
+			if (n.length) return n;
+			break;
+		}
+	}
+	return bundleID;
+}
+
+static NSString *RunShell(NSString *command) {
+	NSTask *task = [[NSTask alloc] init];
+	task.launchPath = @"/bin/sh";
+	task.arguments = @[@"-c", command];
+	NSPipe *pipe = [NSPipe pipe];
+	task.standardOutput = pipe;
+	task.standardError = [NSPipe pipe];
+	@try {
+		[task launch];
+		[task waitUntilExit];
+	} @catch (NSException *e) {
+		return nil;
+	}
+	NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+	if (data.length == 0) return nil;
+	return [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
 }
 
 static NSString *const kGhosttyListScript =
@@ -49,18 +87,17 @@ static NSString *const kGhosttyListScript =
 	 @"return out\n";
 
 static NSArray<NSDictionary *> *ListGhosttyTerminals(void) {
-	if (!GhosttyRunning()) return @[];
+	if (!AppRunning(kAppGhostty)) return @[];
 	NSDictionary *err = nil;
 	NSString *out = RunAppleScript(kGhosttyListScript, &err);
 	if (out.length == 0) return @[];
 	NSMutableArray *result = [NSMutableArray array];
-	NSString *recSep = @"@@ROW@@";
-	NSString *fieldSep = @"@@FLD@@";
-	for (NSString *line in [out componentsSeparatedByString:recSep]) {
+	for (NSString *line in [out componentsSeparatedByString:kRowSep]) {
 		if (line.length == 0) continue;
-		NSArray *parts = [line componentsSeparatedByString:fieldSep];
+		NSArray *parts = [line componentsSeparatedByString:kFieldSep];
 		if (parts.count < 5) continue;
 		[result addObject:@{
+			@"app": kAppGhostty,
 			@"id": parts[0],
 			@"tty": parts[1],
 			@"pid": @([parts[2] integerValue]),
@@ -69,6 +106,158 @@ static NSArray<NSDictionary *> *ListGhosttyTerminals(void) {
 		}];
 	}
 	return result;
+}
+
+// iTerm2: window name holds the active session title. Session tty is the
+// stable handle; focus with `select`.
+static NSString *const kITermListScript =
+	@"tell application \"iTerm\"\n"
+	 @"set out to \"\"\n"
+	 @"set d1 to \"@@ROW@@\"\n"
+	 @"set d2 to \"@@FLD@@\"\n"
+	 @"repeat with w in windows\n"
+	 @"set wn to (name of w) as text\n"
+	 @"repeat with t in tabs of w\n"
+	 @"repeat with s in sessions of t\n"
+	 @"set out to out & (id of s) & d2 & (tty of s) & d2 & wn & d1\n"
+	 @"end repeat\n"
+	 @"end repeat\n"
+	 @"end repeat\n"
+	 @"end tell\n"
+	 @"return out\n";
+
+static NSArray<NSDictionary *> *ListITermTerminals(void) {
+	if (!AppRunning(kAppITerm)) return @[];
+	NSDictionary *err = nil;
+	NSString *out = RunAppleScript(kITermListScript, &err);
+	if (out.length == 0) return @[];
+	NSMutableArray *result = [NSMutableArray array];
+	for (NSString *line in [out componentsSeparatedByString:kRowSep]) {
+		if (line.length == 0) continue;
+		NSArray *parts = [line componentsSeparatedByString:kFieldSep];
+		if (parts.count < 3) continue;
+		[result addObject:@{
+			@"app": kAppITerm,
+			@"id": parts[0],
+			@"tty": parts[1],
+			@"name": parts[2],
+			@"cwd": @"",
+		}];
+	}
+	return result;
+}
+
+// Apple Terminal: tabs carry tty + selected; window carries id + title.
+static NSString *const kTerminalListScript =
+	@"tell application \"Terminal\"\n"
+	 @"set out to \"\"\n"
+	 @"set d1 to \"@@ROW@@\"\n"
+	 @"set d2 to \"@@FLD@@\"\n"
+	 @"repeat with w in windows\n"
+	 @"set wid to (id of w) as text\n"
+	 @"set wn to (name of w) as text\n"
+	 @"repeat with t in tabs of w\n"
+	 @"set out to out & wid & \"@\" & (tty of t) & d2 & wid & d2 & (tty of t) & d2 & wn & d1\n"
+	 @"end repeat\n"
+	 @"end repeat\n"
+	 @"end tell\n"
+	 @"return out\n";
+
+static NSArray<NSDictionary *> *ListAppleTerminalWindows(void) {
+	if (!AppRunning(kAppTerminal)) return @[];
+	NSDictionary *err = nil;
+	NSString *out = RunAppleScript(kTerminalListScript, &err);
+	if (out.length == 0) return @[];
+	NSMutableArray *result = [NSMutableArray array];
+	for (NSString *line in [out componentsSeparatedByString:kRowSep]) {
+		if (line.length == 0) continue;
+		NSArray *parts = [line componentsSeparatedByString:kFieldSep];
+		if (parts.count < 4) continue;
+		[result addObject:@{
+			@"app": kAppTerminal,
+			@"id": parts[0],
+			@"tty": parts[2],
+			@"win": parts[1],
+			@"name": parts[3],
+			@"cwd": @"",
+		}];
+	}
+	return result;
+}
+
+// Resolve the foreground process pid + cwd for a tty when the terminal's
+// AppleScript dictionary does not expose them.
+static NSInteger PidForTTY(NSString *ttyPath) {
+	NSString *tty = [ttyPath lastPathComponent];
+	if (tty.length == 0) return 0;
+	NSString *out = RunShell([NSString stringWithFormat:@"ps -t %@ -o pid= | head -1", tty]);
+	return out.integerValue;
+}
+
+static NSString *CwdForPID(NSInteger pid) {
+	if (pid <= 0) return @"";
+	NSString *out = RunShell([NSString stringWithFormat:@"lsof -a -p %ld -d cwd -Fn 2>/dev/null | sed -n 's/^n//p' | head -1", (long)pid]);
+	return [out stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+}
+
+static NSArray<NSDictionary *> *LoadRegistry(void);
+
+// Walk the process tree from a tty's foreground process up to the owning GUI
+// app. This is the generic fallback for terminals without an AppleScript
+// dictionary (Warp, Alacritty, Kitty, WezTerm, ...).
+static NSDictionary *TerminalAppForTTY(NSString *ttyPath) {
+	NSString *tty = [ttyPath lastPathComponent];
+	if (tty.length == 0) return nil;
+	NSString *out = RunShell([NSString stringWithFormat:@"ps -t %@ -o pid= | head -1", tty]);
+	pid_t pid = (pid_t)out.integerValue;
+	if (pid <= 1) return nil;
+	NSArray<NSRunningApplication *> *apps = [[NSWorkspace sharedWorkspace] runningApplications];
+	for (int depth = 0; depth < 12 && pid > 1; depth++) {
+		for (NSRunningApplication *app in apps) {
+			if (app.processIdentifier == pid && app.bundleIdentifier) {
+				return @{ @"pid": @(pid), @"bundleId": app.bundleIdentifier };
+			}
+		}
+		NSString *pout = RunShell([NSString stringWithFormat:@"ps -p %d -o ppid=", pid]);
+		pid_t ppid = (pid_t)pout.integerValue;
+		if (ppid == pid || ppid <= 1) break;
+		pid = ppid;
+	}
+	return nil;
+}
+
+static NSArray<NSDictionary *> *ListAllTerminals(void) {
+	NSMutableArray<NSDictionary *> *all = [NSMutableArray array];
+	[all addObjectsFromArray:ListGhosttyTerminals()];
+	[all addObjectsFromArray:ListITermTerminals()];
+	[all addObjectsFromArray:ListAppleTerminalWindows()];
+
+	// Supplement: live omp sessions registered on ttys that the AppleScript
+	// enumerations above did not cover (any other terminal app).
+	NSMutableSet<NSString *> *covered = [NSMutableSet set];
+	for (NSDictionary *t in all) {
+		NSString *tty = t[@"tty"];
+		if ([tty isKindOfClass:[NSString class]] && tty.length) [covered addObject:[tty lastPathComponent]];
+	}
+	for (NSDictionary *e in LoadRegistry()) {
+		if (e[@"endedAt"] != nil && e[@"endedAt"] != [NSNull null]) continue;
+		NSString *tty = e[@"tty"];
+		if (![tty isKindOfClass:[NSString class]] || tty.length == 0) continue;
+		if ([covered containsObject:tty]) continue;
+		NSString *ttyPath = [@"/dev/" stringByAppendingString:tty];
+		NSDictionary *app = TerminalAppForTTY(ttyPath);
+		if (!app) continue;
+		[covered addObject:tty];
+		[all addObject:@{
+			@"app": app[@"bundleId"],
+			@"id": ttyPath,
+			@"tty": ttyPath,
+			@"pid": e[@"pid"] ?: @0,
+			@"name": @"",
+			@"cwd": e[@"cwd"] ?: @"",
+		}];
+	}
+	return all;
 }
 
 static NSArray<NSDictionary *> *LoadRegistry(void) {
@@ -151,7 +340,9 @@ static NSString *CleanTitle(NSString *raw) {
 }
 
 @interface SwitchRow : NSObject
+@property (nonatomic, copy) NSString *app;
 @property (nonatomic, copy) NSString *terminalId;
+@property (nonatomic, copy) NSString *tty;
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) NSString *cwd;
 @property (nonatomic, assign) BOOL isOmp;
@@ -160,17 +351,19 @@ static NSString *CleanTitle(NSString *raw) {
 @end
 
 static NSArray<SwitchRow *> *BuildRows(void) {
-	NSArray<NSDictionary *> *terminals = ListGhosttyTerminals();
+	NSArray<NSDictionary *> *terminals = ListAllTerminals();
 	NSArray<NSDictionary *> *registry = LoadRegistry();
 	NSMutableArray<SwitchRow *> *rows = [NSMutableArray array];
 	for (NSDictionary *term in terminals) {
 		NSString *tty = term[@"tty"];
 		NSString *ttyBase = [tty lastPathComponent];
+		NSInteger pid = [term[@"pid"] integerValue];
+		if (pid <= 0) pid = PidForTTY(tty);
 		NSDictionary *reg = nil;
 		// 1) live entry whose pid is the terminal's foreground process (exact).
 		for (NSDictionary *e in registry) {
 			if (e[@"endedAt"] != nil && e[@"endedAt"] != [NSNull null]) continue;
-			if ([e[@"pid"] isKindOfClass:[NSNumber class]] && [e[@"pid"] longLongValue] == [term[@"pid"] longLongValue]) { reg = e; break; }
+			if ([e[@"pid"] isKindOfClass:[NSNumber class]] && [e[@"pid"] longLongValue] == pid) { reg = e; break; }
 		}
 		// 2) live entry on the same tty (foreground process may be a child).
 		if (!reg) {
@@ -186,7 +379,7 @@ static NSArray<SwitchRow *> *BuildRows(void) {
 			}
 		}
 		NSDictionary *termSession = ReadTerminalSession(ttyBase);
-		NSString *procPath = ProcessPath([term[@"pid"] intValue]);
+		NSString *procPath = ProcessPath((int)pid);
 		BOOL isOmp = reg != nil || termSession != nil || (procPath && [procPath hasSuffix:@"/omp"]);
 
 		NSString *title = nil;
@@ -196,11 +389,15 @@ static NSArray<SwitchRow *> *BuildRows(void) {
 			title = ReadSessionTitle(sessionFile);
 		}
 		if (title.length == 0) title = CleanTitle(term[@"name"]);
-		if (title.length == 0) title = [term[@"cwd"] lastPathComponent];
-		NSString *cwd = [reg[@"cwd"] isKindOfClass:[NSString class]] ? reg[@"cwd"] : (termSession[@"cwd"] ?: term[@"cwd"]);
+		NSString *cwd = [reg[@"cwd"] isKindOfClass:[NSString class]] ? reg[@"cwd"] : termSession[@"cwd"];
+		if (cwd.length == 0) cwd = [term[@"cwd"] length] ? term[@"cwd"] : CwdForPID(pid);
+		if (title.length == 0) title = [cwd lastPathComponent];
+		if (title.length == 0) title = @"(无标题)";
 
 		SwitchRow *row = [[SwitchRow alloc] init];
+		row.app = term[@"app"] ?: @"";
 		row.terminalId = term[@"id"] ?: @"";
+		row.tty = tty ?: @"";
 		row.title = CleanTitle(title ?: @"") ?: @"";
 		row.cwd = cwd ?: @"";
 		row.isOmp = isOmp;
@@ -209,18 +406,99 @@ static NSArray<SwitchRow *> *BuildRows(void) {
 	return rows;
 }
 
-static void FocusTerminal(NSString *terminalId) {
-	NSString *escaped = [terminalId stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
-	// activate 让 Ghostty 成为 active app 并拿到键盘焦点；只 focus terminal 只会把窗口前置，
-	// 当切换面板以快捷键激活过本 App 时，输入焦点仍留在面板（accessory app）上。
-	NSString *source = [NSString stringWithFormat:
-		@"tell application \"Ghostty\"\n"
-		 @"activate\n"
-		 @"focus terminal id \"%@\"\n"
-		 @"end tell", escaped];
+// Activate the owning app and raise the window whose title best matches
+// `title`. Used for terminals with no AppleScript focus interface.
+static void FocusGenericApp(NSString *bundleID, NSString *title, NSString *ttyPath) {
+	NSRunningApplication *target = nil;
+	for (NSRunningApplication *cand in [[NSWorkspace sharedWorkspace] runningApplications]) {
+		if ([cand.bundleIdentifier isEqualToString:bundleID]) { target = cand; break; }
+	}
+	if (!target) return;
+	[target activateWithOptions:0];
+
+	AXUIElementRef axApp = AXUIElementCreateApplication(target.processIdentifier);
+	if (!axApp) return;
+	CFTypeRef windowsVal = NULL;
+	if (AXUIElementCopyAttributeValue(axApp, kAXWindowsAttribute, &windowsVal) == kAXErrorSuccess && windowsVal) {
+		CFArrayRef windows = (CFArrayRef)windowsVal;
+		CFIndex count = CFArrayGetCount(windows);
+		AXUIElementRef best = NULL;
+		CGFloat bestScore = -1;
+		NSString *needle = CleanTitle(title ?: @"");
+		for (CFIndex i = 0; i < count; i++) {
+			AXUIElementRef win = (AXUIElementRef)CFArrayGetValueAtIndex(windows, i);
+			CFTypeRef t = NULL;
+			NSString *wtitle = nil;
+			if (AXUIElementCopyAttributeValue(win, kAXTitleAttribute, &t) == kAXErrorSuccess && t) {
+				wtitle = [NSString stringWithString:(__bridge NSString *)t];
+				CFRelease(t);
+			}
+			CGFloat score = 0;
+			if (wtitle.length && needle.length) {
+				if ([wtitle isEqualToString:needle]) score = 100;
+				else if ([wtitle rangeOfString:needle].location != NSNotFound) score = 50;
+			}
+			if (score > bestScore) { bestScore = score; best = win; }
+		}
+		if (best) {
+			AXUIElementSetAttributeValue(best, kAXMainAttribute, kCFBooleanTrue);
+			AXUIElementPerformAction(best, kAXRaiseAction);
+		}
+		CFRelease(windowsVal);
+	}
+	CFRelease(axApp);
+}
+
+static void FocusTerminal(NSString *app, NSString *terminalId, NSString *ttyPath, NSString *title) {
+	NSString *escapedId = [terminalId stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+	NSString *escapedTty = [ttyPath stringByReplacingOccurrencesOfString:@"\"" withString:@"\\\""];
+	NSString *source = nil;
+	if ([app isEqualToString:kAppGhostty]) {
+		// activate 让 Ghostty 成为 active app 并拿到键盘焦点；只 focus terminal 只会把窗口前置。
+		source = [NSString stringWithFormat:
+			@"tell application \"Ghostty\"\n"
+			 @"activate\n"
+			 @"focus terminal id \"%@\"\n"
+			 @"end tell", escapedId];
+	} else if ([app isEqualToString:kAppITerm]) {
+		source = [NSString stringWithFormat:
+			@"tell application \"iTerm\"\n"
+			 @"activate\n"
+			 @"repeat with w in windows\n"
+			 @"repeat with t in tabs of w\n"
+			 @"repeat with s in sessions of t\n"
+			 @"if (id of s) is \"%@\" then\n"
+			 @"select s\n"
+			 @"return\n"
+			 @"end if\n"
+			 @"end repeat\n"
+			 @"end repeat\n"
+			 @"end repeat\n"
+			 @"end tell", escapedId];
+	} else if ([app isEqualToString:kAppTerminal]) {
+		// terminalId is "<windowId>@<tty>": select the tab by its tty.
+		source = [NSString stringWithFormat:
+			@"tell application \"Terminal\"\n"
+			 @"activate\n"
+			 @"repeat with w in windows\n"
+			 @"repeat with t in tabs of w\n"
+			 @"if (tty of t) is \"%@\" then\n"
+			 @"set selected tab of w to t\n"
+			 @"set frontmost of w to true\n"
+			 @"return\n"
+			 @"end if\n"
+			 @"end repeat\n"
+			 @"end repeat\n"
+			 @"end tell", escapedTty];
+	} else {
+		// Generic fallback: activate the owning app, then raise the AX window
+		// whose title contains the row's session title.
+		FocusGenericApp(app, title, ttyPath);
+		return;
+	}
 	NSDictionary *err = nil;
 	RunAppleScript(source, &err);
-	if (err) NSLog(@"focus failed: %@", err);
+	if (err) NSLog(@"focus failed (%@): %@", app, err);
 }
 
 static NSString *AbbreviateHome(NSString *path) {
@@ -443,7 +721,7 @@ static NSString *AbbreviateHome(NSString *path) {
 			[out addObject:row];
 			continue;
 		}
-		NSString *haystack = [[NSString stringWithFormat:@"%@ %@", row.title ?: @"", row.cwd ?: @""] lowercaseString];
+		NSString *haystack = [[NSString stringWithFormat:@"%@ %@ %@", row.title ?: @"", row.cwd ?: @"", AppDisplayName(row.app)] lowercaseString];
 		BOOL ok = YES;
 		for (NSString *tok in tokens) {
 			if ([haystack rangeOfString:tok].location == NSNotFound) { ok = NO; break; }
@@ -477,7 +755,7 @@ static NSString *AbbreviateHome(NSString *path) {
 	if (row >= (NSInteger)self.filteredRows.count) return;
 	SwitchRow *r = self.filteredRows[(NSUInteger)row];
 	[self.panel orderOut:nil];
-	FocusTerminal(r.terminalId);
+	FocusTerminal(r.app, r.terminalId, r.tty, r.title);
 	self.allRows = @[];
 	self.filteredRows = @[];
 }
@@ -544,7 +822,9 @@ static NSString *AbbreviateHome(NSString *path) {
 	NSTextField *title = (NSTextField *)[cell viewWithTag:1];
 	NSTextField *sub = (NSTextField *)[cell viewWithTag:2];
 	title.stringValue = r.title.length ? r.title : @"(无标题)";
-	sub.stringValue = AbbreviateHome(r.cwd);
+	NSString *cwdText = AbbreviateHome(r.cwd);
+	NSString *appName = AppDisplayName(r.app);
+	sub.stringValue = cwdText.length ? [NSString stringWithFormat:@"%@  ·  %@", cwdText, appName] : appName;
 	return cell;
 }
 
@@ -615,8 +895,8 @@ static OSStatus HotKeyPressedHandler(EventHandlerCallRef nextHandler, EventRef e
 }
 
 - (void)focusClicked:(NSMenuItem *)sender {
-	NSString *terminalId = sender.representedObject;
-	if ([terminalId isKindOfClass:[NSString class]]) FocusTerminal(terminalId);
+	SwitchRow *r = sender.representedObject;
+	if ([r isKindOfClass:[SwitchRow class]]) FocusTerminal(r.app, r.terminalId, r.tty, r.title);
 }
 
 - (void)refreshClicked:(id)sender {
@@ -643,24 +923,25 @@ static OSStatus HotKeyPressedHandler(EventHandlerCallRef nextHandler, EventRef e
 	}
 
 	NSString *headerTitle = rows.count == 0
-		? @"没有 Ghostty 终端"
+		? @"没有终端窗口"
 		: [NSString stringWithFormat:@"%lu 个 OMP 会话 · %lu 个终端", (unsigned long)ompCount, (unsigned long)rows.count];
 	NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:headerTitle action:nil keyEquivalent:@""];
 	header.enabled = NO;
 	[self.menu addItem:header];
 
 	if (rows.count == 0) {
-		NSMenuItem *empty = [[NSMenuItem alloc] initWithTitle:@"未发现 Ghostty 终端" action:nil keyEquivalent:@""];
+		NSMenuItem *empty = [[NSMenuItem alloc] initWithTitle:@"未发现终端窗口" action:nil keyEquivalent:@""];
 		empty.enabled = NO;
 		[self.menu addItem:empty];
 	} else {
 		for (SwitchRow *r in rows) {
 			NSString *cwdName = [r.cwd lastPathComponent];
-			NSString *title = [NSString stringWithFormat:@"%@  ·  %@", r.title.length ? r.title : @"(无标题)", cwdName];
+			NSString *appName = AppDisplayName(r.app);
+			NSString *title = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", r.title.length ? r.title : @"(无标题)", cwdName, appName];
 			NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(focusClicked:) keyEquivalent:@""];
 			item.target = self;
 			item.toolTip = r.cwd;
-			item.representedObject = r.terminalId;
+			item.representedObject = r;
 			[self.menu addItem:item];
 		}
 	}
@@ -681,12 +962,12 @@ int main(int argc, const char *argv[]) {
 		if (argc > 1 && strcmp(argv[1], "--dump") == 0) {
 			NSArray<SwitchRow *> *rows = BuildRows();
 			for (SwitchRow *r in rows) {
-				printf("%s %s | %s | %s\n", r.isOmp ? "[omp]" : "[term]", r.title.UTF8String, r.cwd.UTF8String, r.terminalId.UTF8String);
+				printf("%s [%s] %s | %s | %s | %s\n", r.isOmp ? "[omp]" : "[term]", r.app.UTF8String, r.title.UTF8String, r.cwd.UTF8String, r.terminalId.UTF8String, r.tty.UTF8String);
 			}
 			return 0;
 		}
-		if (argc > 2 && strcmp(argv[1], "--focus") == 0) {
-			FocusTerminal([NSString stringWithUTF8String:argv[2]]);
+		if (argc > 4 && strcmp(argv[1], "--focus") == 0) {
+			FocusTerminal([NSString stringWithUTF8String:argv[2]], [NSString stringWithUTF8String:argv[3]], [NSString stringWithUTF8String:argv[4]], argc > 5 ? [NSString stringWithUTF8String:argv[5]] : @"");
 			return 0;
 		}
 
