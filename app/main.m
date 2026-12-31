@@ -7,6 +7,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <Carbon/Carbon.h>
+#import <QuartzCore/QuartzCore.h>
 #import <libproc.h>
 
 static NSString *const kAppGhostty = @"com.mitchellh.ghostty";
@@ -534,6 +535,8 @@ static NSString *AbbreviateHome(NSString *path) {
 @property (nonatomic, strong) NSArray<SwitchRow *> *allRows;
 @property (nonatomic, strong) NSArray<SwitchRow *> *filteredRows;
 @property (nonatomic, strong) NSRunningApplication *previousApp;
+@property (nonatomic, assign) NSInteger animationGeneration;
+@property (nonatomic, assign) BOOL firstLoad;
 @end
 
 @implementation SwitcherController
@@ -641,7 +644,9 @@ static NSString *AbbreviateHome(NSString *path) {
 }
 
 - (void)show {
+	self.animationGeneration += 1;
 	self.previousApp = [[NSWorkspace sharedWorkspace] frontmostApplication];
+	self.firstLoad = YES;
 	self.searchField.stringValue = @"";
 	self.allRows = @[];
 	self.filteredRows = @[];
@@ -654,16 +659,26 @@ static NSString *AbbreviateHome(NSString *path) {
 	}
 	if (!screen) screen = [NSScreen mainScreen];
 
-	[self layoutForRowCount:0];
+	[self layoutForRowCount:0 animated:NO];
 	NSRect f = self.panel.frame;
 	CGFloat topY = screen.frame.origin.y + screen.frame.size.height * 0.80;
 	f.origin.y = topY - f.size.height;
 	f.origin.x = round(screen.frame.origin.x + (screen.frame.size.width - f.size.width) / 2.0);
-	[self.panel setFrame:f display:YES];
+	// Set alpha before ordering front so the first frame is transparent.
+	self.panel.alphaValue = 0.0;
+	[self.panel setFrame:f display:NO];
 
 	[NSApp activateIgnoringOtherApps:YES];
 	[self.panel makeKeyAndOrderFront:nil];
 	[self.panel makeFirstResponder:self.searchField];
+
+	// Spotlight-style entrance: fade in + slight scale-up (0.94 → 1.0).
+	[NSAnimationContext beginGrouping];
+	[NSAnimationContext currentContext].duration = 0.18;
+	[NSAnimationContext currentContext].timingFunction = [CAMediaTimingFunction functionWithControlPoints:0.2 :0.9 :0.3 :1.0];
+	self.panel.animator.alphaValue = 1.0;
+	[NSAnimationContext endGrouping];
+	[self playScaleAnimationFrom:0.94 to:1.0 duration:0.18 key:@"spotlightAppear" easeIn:NO];
 
 	dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
 		NSArray<SwitchRow *> *rows = BuildRows();
@@ -675,21 +690,61 @@ static NSString *AbbreviateHome(NSString *path) {
 	});
 }
 
-- (void)hide {
-	[self.panel orderOut:nil];
-	self.allRows = @[];
-	self.filteredRows = @[];
+// Spotlight-style dismissal: fade out + slight shrink, then order out.
+- (void)hideAnimated {
+	self.animationGeneration += 1;
+	NSInteger generation = self.animationGeneration;
+	if (!self.panel.isVisible) {
+		self.allRows = @[];
+		self.filteredRows = @[];
+		return;
+	}
+	[NSAnimationContext beginGrouping];
+	[NSAnimationContext currentContext].duration = 0.12;
+	[NSAnimationContext currentContext].timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn];
+	self.panel.animator.alphaValue = 0.0;
+	[NSAnimationContext endGrouping];
+	[self playScaleAnimationFrom:1.0 to:0.96 duration:0.12 key:@"spotlightDismiss" easeIn:YES];
+
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.13 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		if (generation != self.animationGeneration) return;
+		[self.panel orderOut:nil];
+		self.panel.alphaValue = 1.0;
+		self.allRows = @[];
+		self.filteredRows = @[];
+	});
 }
 
 - (void)hideAndRestoreFocus {
-	[self hide];
+	[self hideAnimated];
 	NSRunningApplication *prev = self.previousApp;
 	if (prev && !prev.terminated) {
 		[prev activateWithOptions:0];
 	}
 }
 
+// Popular a scale animation on the panel's content layer around its center.
+- (void)playScaleAnimationFrom:(CGFloat)from to:(CGFloat)to duration:(CFTimeInterval)duration key:(NSString *)key easeIn:(BOOL)easeIn {
+	CALayer *layer = self.effectView.layer;
+	if (!layer) return;
+	layer.anchorPoint = CGPointMake(0.5, 0.5);
+	layer.position = CGPointMake(self.effectView.bounds.size.width / 2.0, self.effectView.bounds.size.height / 2.0);
+	CABasicAnimation *scale = [CABasicAnimation animationWithKeyPath:@"transform.scale"];
+	scale.fromValue = @(from);
+	scale.toValue = @(to);
+	scale.duration = duration;
+	scale.timingFunction = easeIn
+		? [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseIn]
+		: [CAMediaTimingFunction functionWithControlPoints:0.2 :0.9 :0.3 :1.0];
+	scale.removedOnCompletion = YES;
+	[layer addAnimation:scale forKey:key];
+}
+
 - (void)layoutForRowCount:(NSInteger)count {
+	[self layoutForRowCount:count animated:NO];
+}
+
+- (void)layoutForRowCount:(NSInteger)count animated:(BOOL)animated {
 	BOOL empty = (count == 0);
 	CGFloat tableH = empty ? 84 : MIN((CGFloat)count, kMaxVisibleRows) * kRowHeight;
 	CGFloat totalH = kSearchHeight + 1 + tableH;
@@ -706,7 +761,15 @@ static NSString *AbbreviateHome(NSString *path) {
 	NSRect f = self.panel.frame;
 	f.origin.y += f.size.height - totalH;
 	f.size = NSMakeSize(kPanelWidth, totalH);
-	[self.panel setFrame:f display:YES];
+	if (animated) {
+		[NSAnimationContext beginGrouping];
+		[NSAnimationContext currentContext].duration = 0.12;
+		[NSAnimationContext currentContext].timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+		[self.panel.animator setFrame:f display:YES];
+		[NSAnimationContext endGrouping];
+	} else {
+		[self.panel setFrame:f display:YES];
+	}
 }
 
 - (void)applyFilter {
@@ -730,7 +793,8 @@ static NSString *AbbreviateHome(NSString *path) {
 	}
 	self.filteredRows = out;
 	[self.tableView reloadData];
-	[self layoutForRowCount:(NSInteger)out.count];
+	[self layoutForRowCount:(NSInteger)out.count animated:!self.firstLoad];
+	self.firstLoad = NO;
 	if (out.count > 0) {
 		[self.tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
 		[self.tableView scrollRowToVisible:0];
